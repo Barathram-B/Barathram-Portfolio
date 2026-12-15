@@ -17,12 +17,19 @@ function createTransporter() {
   const pass = process.env.SMTP_PASS;
 
   if (!user || !pass || pass.startsWith("your_")) {
-    throw new Error("Missing SMTP_USER or SMTP_PASS in backend/.env");
+    throw new Error("Missing SMTP_USER or SMTP_PASS in environment variables");
   }
+
+  const common = {
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+  };
 
   if (process.env.SMTP_HOST) {
     const port = Number(process.env.SMTP_PORT || 587);
     return nodemailer.createTransport({
+      ...common,
       host: process.env.SMTP_HOST,
       port,
       secure: port === 465,
@@ -31,8 +38,92 @@ function createTransporter() {
   }
 
   return nodemailer.createTransport({
+    ...common,
     service: "gmail",
     auth: { user, pass },
+  });
+}
+
+async function sendEmail({
+  senderName,
+  toEmail,
+  toName,
+  replyToEmail,
+  replyToName,
+  subject,
+  text,
+  html,
+}) {
+  const brevoKey = process.env.BREVO_API_KEY?.trim();
+  const resendKey = process.env.RESEND_API_KEY?.trim();
+  const fromEmail = (
+    process.env.MAIL_FROM ||
+    process.env.SMTP_USER ||
+    "barathram0206@gmail.com"
+  ).trim();
+
+  // 1. Brevo HTTP API (works on Render Free Tier over HTTPS port 443)
+  if (brevoKey) {
+    const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        "api-key": brevoKey,
+      },
+      body: JSON.stringify({
+        sender: { name: senderName, email: fromEmail },
+        to: [{ email: toEmail, name: toName || toEmail }],
+        replyTo: { email: replyToEmail, name: replyToName || replyToEmail },
+        subject,
+        textContent: text,
+        htmlContent: html,
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.message || `Brevo API error (${response.status})`);
+    }
+    return;
+  }
+
+  // 2. Resend HTTP API (alternative HTTPS provider)
+  if (resendKey) {
+    const resendFrom =
+      process.env.RESEND_FROM?.trim() || `${senderName} <onboarding@resend.dev>`;
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${resendKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: resendFrom,
+        to: [toEmail],
+        reply_to: replyToEmail,
+        subject,
+        text,
+        html,
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.message || `Resend API error (${response.status})`);
+    }
+    return;
+  }
+
+  // 3. Nodemailer SMTP (for localhost or paid servers allowing outbound SMTP)
+  const transporter = createTransporter();
+  await transporter.sendMail({
+    from: `"${senderName.replaceAll('"', "")}" <${fromEmail}>`,
+    to: toEmail,
+    replyTo: `"${(replyToName || replyToEmail).replaceAll('"', "")}" <${replyToEmail}>`,
+    subject,
+    text,
+    html,
   });
 }
 
@@ -83,7 +174,7 @@ async function verifyAdminRequest(req) {
   }
 }
 
-// POST /api/contact -> send visitor contact form email via Nodemailer
+// POST /api/contact -> send visitor contact form email
 router.post("/", async (req, res) => {
   try {
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
@@ -98,13 +189,18 @@ router.post("/", async (req, res) => {
       return res.status(400).json({ message: "Please provide a valid email address." });
     }
 
-    const transporter = createTransporter();
-    const receiver = (process.env.MAIL_TO || process.env.SMTP_USER).trim();
+    const receiver = (
+      process.env.MAIL_TO ||
+      process.env.SMTP_USER ||
+      "barathram0206@gmail.com"
+    ).trim();
 
-    await transporter.sendMail({
-      from: `"Portfolio Contact" <${process.env.SMTP_USER}>`,
-      to: receiver,
-      replyTo: `"${name.replaceAll('"', "")}" <${email}>`,
+    await sendEmail({
+      senderName: "Portfolio Contact",
+      toEmail: receiver,
+      toName: "Barathram B",
+      replyToEmail: email,
+      replyToName: name,
       subject: `Portfolio Contact from ${name}`,
       text: `Name: ${name}\nEmail: ${email}\n\nMessage:\n${message}`,
       html: `
@@ -121,12 +217,12 @@ router.post("/", async (req, res) => {
 
     res.status(200).json({ message: "Email sent successfully" });
   } catch (err) {
-    console.error("Nodemailer send error:", err.message);
+    console.error("Email send error:", err.message);
     res.status(500).json({ message: "Failed to send email", error: err.message });
   }
 });
 
-// POST /api/contact/reply -> admin replies to a visitor's message via Nodemailer
+// POST /api/contact/reply -> admin replies to a visitor's message
 router.post("/reply", async (req, res) => {
   const authCheck = await verifyAdminRequest(req);
   if (!authCheck.ok) {
@@ -152,13 +248,19 @@ router.post("/reply", async (req, res) => {
       return res.status(400).json({ message: "Reply message cannot be empty." });
     }
 
-    const transporter = createTransporter();
+    const replyAddress = (
+      process.env.MAIL_TO ||
+      process.env.SMTP_USER ||
+      "barathram0206@gmail.com"
+    ).trim();
     const greeting = recipientName ? `Hi ${recipientName},\n\n` : "";
 
-    await transporter.sendMail({
-      from: `"Barathram B" <${process.env.SMTP_USER}>`,
-      to,
-      replyTo: process.env.MAIL_TO || process.env.SMTP_USER,
+    await sendEmail({
+      senderName: "Barathram B",
+      toEmail: to,
+      toName: recipientName || to,
+      replyToEmail: replyAddress,
+      replyToName: "Barathram B",
       subject,
       text: `${greeting}${replyMessage}\n\nBest regards,\nBarathram B`,
       html: `
@@ -173,7 +275,7 @@ router.post("/reply", async (req, res) => {
 
     res.status(200).json({ message: "Reply email sent successfully" });
   } catch (err) {
-    console.error("Nodemailer reply error:", err.message);
+    console.error("Reply email error:", err.message);
     res.status(500).json({ message: "Failed to send reply email", error: err.message });
   }
 });
